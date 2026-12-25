@@ -28,7 +28,8 @@ RuneLite's *Loot Tracker* plugin, which is on by default.
 - Clips go only to your own webhook, and nothing is recorded until you set one. Discord sees your IP address, as with
   anything you do there.
 - The last few seconds are kept in memory only. Nothing is written to disk.
-- The chat box and split private messages are **blacked out** unless you change *Chat*.
+- The chat box and split private messages are **removed** unless you change *Chat*. The area is filled with colours from
+  the scene around it, not a blur of the text, so nothing can be read back.
 - Nothing is recorded on the login, welcome and bank PIN screens, and opening one of them drops what was
   recorded before it. (A clip that was already triggered is still posted.)
 - Like in a screenshot, other players' names and your overlays can be visible.

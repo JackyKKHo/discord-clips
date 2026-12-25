@@ -55,6 +55,8 @@ class FrameRecorder {
     private static final int MAX_IN_FLIGHT = 2;
     /** RuneLite reads frames back from the GPU at full size while drawing, so very large windows are recorded less often */
     private static final long MAX_PIXELS_PER_SECOND = 120_000_000;
+    /** stretched mode smooths the picture, which spreads text by up to this many game pixels */
+    private static final int STRETCH_BLEED = 2;
     /** a requested frame that never arrived (e.g. a failed GPU readback) is forgotten after this */
     private static final long IN_FLIGHT_STALE_MS = 1_000;
 
@@ -258,12 +260,15 @@ class FrameRecorder {
         return w != null && !w.isHidden();
     }
 
-    /** areas to black out, in game coordinates */
+    /** areas to erase, in game coordinates */
     private List<Rectangle> privacyMasks(ChatPrivacy privacy) {
         List<Rectangle> masks = new ArrayList<>();
         if (privacy == ChatPrivacy.HIDE_ALL) {
-            Widget chat = client.getWidget(InterfaceID.Chatbox.CHATAREA);
-            if (isVisible(chat)) masks.add(chat.getBounds());
+            // with the tab buttons, which would look lost on their own
+            for (int id : new int[] {InterfaceID.Chatbox.CHATAREA, InterfaceID.Chatbox.CONTROLS}) {
+                Widget w = client.getWidget(id);
+                if (isVisible(w)) masks.add(w.getBounds());
+            }
         }
         if (privacy != ChatPrivacy.SHOW_ALL) addTextBounds(masks, client.getWidget(InterfaceID.PmChat.CONTAINER), 0);
         return masks;
@@ -296,15 +301,17 @@ class FrameRecorder {
 
         // only used by the worker, and reused for every frame to keep the garbage collector idle
         private final FrameCompressor compressor = new FrameCompressor();
+        private ChatEraser eraser = new ChatEraser();
         private BufferedImage scaled;
 
         /** Wipes what is left of earlier frames. */
         private void forget() {
             compressor.reset();
+            eraser = new ChatEraser();
             scaled = null;
         }
 
-        /** Scales down to {@code maxWidth} (and at most as high) and blacks out {@code masks}, which are in game coordinates. */
+        /** Scales down to {@code maxWidth} (and at most as high) and erases {@code masks}, which are in game coordinates. */
         BufferedImage scale(BufferedImage src, List<Rectangle> masks, @Nullable Dimension game, int maxWidth) {
             int sw = src.getWidth(), sh = src.getHeight();
             double scale = Math.min(1.0, (double) maxWidth / Math.max(sw, sh));
@@ -321,10 +328,14 @@ class FrameRecorder {
                 // in stretched mode the image is larger than the game's own coordinates
                 double gx = (double) fullW / (game != null && game.width > 0 ? game.width : sw);
                 double gy = (double) fullH / (game != null && game.height > 0 ? game.height : sh);
-                for (Rectangle r : masks) {
+                List<Rectangle> areas = new ArrayList<>();
+                for (Rectangle mask : masks) {
+                    Rectangle r = new Rectangle(mask);
+                    r.grow(STRETCH_BLEED, STRETCH_BLEED);
                     int x = (int) Math.floor(r.x * gx) - 1, y = (int) Math.floor(r.y * gy) - 1;
-                    g.fillRect(x, y, (int) Math.ceil(r.width * gx) + 2, (int) Math.ceil(r.height * gy) + 2);
+                    areas.add(new Rectangle(x, y, (int) Math.ceil(r.width * gx) + 3, (int) Math.ceil(r.height * gy) + 3));
                 }
+                eraser.erase(((DataBufferInt) scaled.getRaster().getDataBuffer()).getData(), w, h, areas);
             } finally {
                 g.dispose();
             }

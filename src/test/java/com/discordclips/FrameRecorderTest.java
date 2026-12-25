@@ -152,15 +152,25 @@ public class FrameRecorderTest {
     }
 
     @Test
-    public void chatIsBlackedOut() throws Exception {
+    public void chatAndItsTabsAreRemoved() throws Exception {
         when(config.chatPrivacy()).thenReturn(ChatPrivacy.HIDE_ALL);
         show(InterfaceID.Chatbox.CHATAREA, true);
+        show(InterfaceID.Chatbox.CONTROLS, true);
+        Rectangle chat = client.getWidget(InterfaceID.Chatbox.CHATAREA).getBounds();
+        Rectangle tabs = new Rectangle(chat.x, chat.y + chat.height, chat.width, 23);
+        when(client.getWidget(InterfaceID.Chatbox.CONTROLS).getBounds()).thenReturn(tabs);
+        BufferedImage image = white();
+        Graphics2D g = image.createGraphics();
+        g.setColor(java.awt.Color.RED);
+        g.fill(chat.union(tabs));
+        g.dispose();
         tick();
-        requests.get(1).accept(white());
+        requests.get(1).accept(image);
         await(1);
         ClipFrame f = recorder.window(0, Long.MAX_VALUE).get(0);
         assertEquals(560, f.getWidth());
-        assertEquals(0, TestFrames.rgb(f, 190, 300));
+        byte[] yuv = new FrameReader().read(f);
+        for (int i = 0; i < f.getWidth() * f.getHeight(); i++) assertTrue("dark at " + i, (yuv[i] & 0xFF) > 225);
         assertEquals(0xFFFFFF, TestFrames.rgb(f, 20, 20));
     }
 

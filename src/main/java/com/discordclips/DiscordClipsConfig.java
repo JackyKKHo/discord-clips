@@ -63,7 +63,7 @@ public interface DiscordClipsConfig extends Config {
     @ConfigSection(name = "Video", description = "How clips look", position = 2)
     String videoSection = "video";
 
-    @ConfigItem(keyName = "chatPrivacy", name = "Chat", description = "Blacks out the chat box and split private messages in clips", section = videoSection, position = 0)
+    @ConfigItem(keyName = "chatPrivacy", name = "Chat", description = "Removes the chat box and split private messages from clips and fills the area with colours from around it", section = videoSection, position = 0)
     default ChatPrivacy chatPrivacy() {
         return ChatPrivacy.HIDE_ALL;
     }

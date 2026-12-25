@@ -8,13 +8,13 @@ import java.awt.Graphics2D;
 import java.awt.Rectangle;
 import java.awt.image.BufferedImage;
 import java.util.List;
+import java.util.Random;
 
 import static org.junit.Assert.*;
 
 /**
- * {@link FrameRecorder#toFrame} masking. The "secret" (chat text) is painted pure red inside the widget
- * bounds on a white game; after downscaling + masking, no output pixel may carry any red tint, every
- * output pixel fully inside the mask must be black, and pixels well away from it must be untouched.
+ * The "secret" (chat text) is painted pure red inside the widget bounds on a white game; after downscaling and
+ * erasing it, no output pixel may carry any red tint, and the area must look like the white around it.
  */
 public class PrivacyMaskTest {
 
@@ -50,18 +50,17 @@ public class PrivacyMaskTest {
             for (int x = 0; x < w; x++) {
                 int c = rgb(f, x, y);
                 int r = c >> 16 & 0xFF, g = c >> 8 & 0xFF, b = c & 0xFF;
-                // white/black/grey mixes have r == g == b; any red tint means chat leaked
+                // any red tint means chat leaked
                 assertTrue(String.format("secret leaked at (%d,%d): %06X", x, y, c), r - Math.min(g, b) <= 8);
 
-                boolean inside = false, near = false;
+                boolean near = false;
                 for (Rectangle m : masks) {
-                    double gx0 = m.x * outScaleX, gy0 = m.y * outScaleY;
-                    double gx1 = (m.x + m.width) * outScaleX, gy1 = (m.y + m.height) * outScaleY;
-                    if (x >= gx0 && x + 1 <= gx1 && y >= gy0 && y + 1 <= gy1) inside = true;
+                    double gx0 = (m.x - 2) * outScaleX, gy0 = (m.y - 2) * outScaleY;
+                    double gx1 = (m.x + m.width + 2) * outScaleX, gy1 = (m.y + m.height + 2) * outScaleY;
                     if (x >= gx0 - 4 && x <= gx1 + 3 && y >= gy0 - 4 && y <= gy1 + 3) near = true;
                 }
-                if (inside) assertEquals(String.format("(%d,%d) inside the mask is not black: %06X", x, y, c), 0, c);
-                else if (!near) assertEquals(String.format("(%d,%d) far from the mask was altered: %06X", x, y, c), 0xFFFFFF, c);
+                if (near) assertTrue(String.format("(%d,%d) does not blend in: %06X", x, y, c), g >= 0xF0);
+                else assertEquals(String.format("(%d,%d) far from the mask was altered: %06X", x, y, c), 0xFFFFFF, c);
             }
         }
     }
@@ -126,9 +125,6 @@ public class PrivacyMaskTest {
         };
         BufferedImage f = scale(frame(765, 503, game, edges), List.of(edges), game, 560);
         assertMasked(f, 560.0 / 765, (double) f.getHeight() / 503, edges);
-        // the extreme corners covered by the masks are black
-        assertEquals(0, rgb(f, 0, f.getHeight() - 1));
-        assertEquals(0, rgb(f, f.getWidth() - 1, 0));
     }
 
     @Test
@@ -141,7 +137,7 @@ public class PrivacyMaskTest {
 
     @Test
     public void oneGamePixelMaskStillHidesItsPixel() {
-        // a 1x1 game-pixel secret at a 0.37 scale must still be blacked out (no sub-pixel bleed)
+        // a 1x1 game-pixel secret at a 0.37 scale must still be hidden (no sub-pixel bleed)
         Dimension game = new Dimension(1513, 851);
         Rectangle dot = new Rectangle(777, 431, 1, 1);
         BufferedImage f = scale(frame(1513, 851, game, dot), List.of(dot), game, 560);
@@ -189,5 +185,59 @@ public class PrivacyMaskTest {
         s.scale(frame(64, 64, game, new Rectangle(0, 0, 64, 64)), List.of(), game, 640);
         BufferedImage clear = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
         assertEquals(0, rgb(s.scale(clear, List.of(), game, 640), 32, 32));
+    }
+
+    /** The strongest form of "can't be read back": whatever the chat says, the picture is the same. */
+    @Test
+    public void theHiddenTextMakesNoDifferenceAtAll() {
+        Dimension game = new Dimension(1650, 1000);
+        Rectangle chat = new Rectangle(0, 835, 519, 165);
+        List<Rectangle> masks = List.of(chat, new Rectangle(0, 700, 300, 13), new Rectangle(0, 713, 410, 13), new Rectangle(0, 726, 150, 13));
+        for (int maxWidth : new int[] {320, 800, 1280}) {
+            BufferedImage a = scale(chatter(game, masks, 1), masks, game, maxWidth), b = scale(chatter(game, masks, 2), masks, game, maxWidth);
+            for (int y = 0; y < a.getHeight(); y++) {
+                for (int x = 0; x < a.getWidth(); x++) assertEquals("(" + x + "," + y + ") at " + maxWidth, rgb(a, x, y), rgb(b, x, y));
+            }
+        }
+    }
+
+    /** the same colourful scene for every seed, with different noise in the areas */
+    private static BufferedImage chatter(Dimension game, List<Rectangle> areas, long seed) {
+        BufferedImage img = new BufferedImage(game.width, game.height, BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < game.height; y++) for (int x = 0; x < game.width; x++) img.setRGB(x, y, x * 255 / game.width << 16 | y * 255 / game.height << 8 | (x ^ y) & 0xFF);
+        Random random = new Random(seed);
+        for (Rectangle r : areas) {
+            for (int y = r.y; y < r.y + r.height; y++) for (int x = r.x; x < r.x + r.width; x++) img.setRGB(x, y, random.nextInt(0x1000000));
+        }
+        return img;
+    }
+
+    @Test
+    public void theAreaFadesBetweenTheColoursAroundIt() {
+        int[] px = new int[200 * 100];
+        for (int i = 0; i < px.length; i++) px[i] = i % 200 < 100 ? 0x204060 : 0xA0C0E0;
+        new ChatEraser().erase(px, 200, 100, List.of(new Rectangle(60, 0, 80, 100)));
+        int last = 0;
+        for (int x = 0; x < 200; x++) {
+            int red = px[50 * 200 + x] >> 16;
+            assertTrue("step at " + x, red >= last - 2 && (x == 0 || red - last < 32));
+            last = red;
+        }
+        assertEquals(0x204060, px[50 * 200 + 59]);
+        assertEquals(0xA0C0E0, px[50 * 200 + 140]);
+    }
+
+    @Test
+    public void textSmearedByStretchedModeIsHiddenToo() {
+        Dimension game = new Dimension(800, 600);
+        Rectangle pm = new Rectangle(0, 435, 300, 13), smeared = new Rectangle(0, 433, 302, 17);
+        BufferedImage a = scale(chatter(new Dimension(1200, 900), List.of(times(smeared, 1.5)), 1), List.of(pm), game, 1280);
+        BufferedImage b = scale(chatter(new Dimension(1200, 900), List.of(times(smeared, 1.5)), 2), List.of(pm), game, 1280);
+        for (int y = 0; y < a.getHeight(); y++) for (int x = 0; x < a.getWidth(); x++) assertEquals(x + "," + y, rgb(a, x, y), rgb(b, x, y));
+    }
+
+    private static Rectangle times(Rectangle r, double f) {
+        int x = (int) Math.floor(r.x * f), y = (int) Math.floor(r.y * f);
+        return new Rectangle(x, y, (int) Math.ceil((r.x + r.width) * f) - x, (int) Math.ceil((r.y + r.height) * f) - y);
     }
 }
