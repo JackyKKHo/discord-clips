@@ -8,6 +8,7 @@ happened and 1 second after. The video plays right inside the message. No record
 - **Valuable loot**, from a value you choose (1M by default)
 - **Collection log** slots
 - **Pets**
+- **Personal bests**: new best times that the game announces, such as boss kills, raids and agility laps
 - **Deaths**
 - **Anything else**, when you press the *Clip that* hotkey
 

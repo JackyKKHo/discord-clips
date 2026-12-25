@@ -50,12 +50,17 @@ public interface DiscordClipsConfig extends Config {
         return true;
     }
 
-    @ConfigItem(keyName = "deaths", name = "Deaths", description = "Your own deaths", section = momentsSection, position = 4)
+    @ConfigItem(keyName = "personalBests", name = "Personal bests", description = "New personal best times, such as boss kills, raids and agility laps", section = momentsSection, position = 4)
+    default boolean personalBests() {
+        return true;
+    }
+
+    @ConfigItem(keyName = "deaths", name = "Deaths", description = "Your own deaths", section = momentsSection, position = 5)
     default boolean deaths() {
         return true;
     }
 
-    @ConfigItem(keyName = "hotkey", name = "Clip that hotkey", description = "Posts a clip of the last few seconds whenever you press this", section = momentsSection, position = 5)
+    @ConfigItem(keyName = "hotkey", name = "Clip that hotkey", description = "Posts a clip of the last few seconds whenever you press this", section = momentsSection, position = 6)
     default Keybind hotkey() {
         return Keybind.NOT_SET;
     }

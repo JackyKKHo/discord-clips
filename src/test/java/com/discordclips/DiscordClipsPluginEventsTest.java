@@ -9,6 +9,7 @@ import net.runelite.api.Player;
 import net.runelite.api.ScriptID;
 import net.runelite.api.events.ActorDeath;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ScriptPreFired;
 import net.runelite.api.gameval.VarClientID;
 import net.runelite.api.gameval.VarbitID;
@@ -267,5 +268,85 @@ public class DiscordClipsPluginEventsTest {
         String text = DiscordClipsPlugin.describe(drops, 28_000_000);
         assertTrue(text, text.startsWith("7 x Item 7 (7,000K)\n") || text.startsWith("7 x Item 7 (7M)\n"));
         assertTrue(text, text.endsWith("and 2 more\n**Total: 28,000,000 gp**"));
+    }
+
+    private void assertPersonalBest(String expected, String... messages) {
+        when(config.personalBests()).thenReturn(true);
+        for (String m : messages) chat(m);
+        plugin.onGameTick(new GameTick());
+        assertEquals(expected, sent());
+    }
+
+    @Test
+    public void personalBest() {
+        assertPersonalBest("Zezima got a new personal best at Zulrah\n**1:01.20**",
+            "Your Zulrah kill count is: <col=ff0000>4</col>.", "Fight duration: <col=ff0000>1:01.20</col> (new personal best).");
+    }
+
+    @Test
+    public void personalBestBeforeTheKillCount() {
+        assertPersonalBest("Zezima got a new personal best at Theatre of Blood\n**17:00**",
+            "Theatre of Blood completion time: <col=ff0000>17:00</col> (new personal best)", "Your completed Theatre of Blood count is: <col=ff0000>73</col>.");
+    }
+
+    @Test
+    public void personalBestLap() {
+        assertPersonalBest("Zezima got a new personal best at Prifddinas Agility Course\n**1:01**",
+            "Your Prifddinas Agility Course lap count is: @mes_hl_red@2</col>.", "Lap duration: @mes_hl_red@1:01</col> (new personal best).");
+    }
+
+    @Test
+    public void personalBestWithoutAKillCount() {
+        assertPersonalBest("Zezima got a new personal best\n**5:03**",
+            "Floor 5 time: <col=ff0000>1:47</col> (new personal best)<br>Overall time: <col=ff0000>5:03</col> (new personal best)");
+    }
+
+    @Test
+    public void personalBestInARaid() {
+        ChatMessage raid = new ChatMessage();
+        raid.setType(ChatMessageType.FRIENDSCHATNOTIFICATION);
+        raid.setMessage("<col=ef20ff>Congratulations - your raid is complete!</col><br>Team size: <col=ff0000>24+ players</col> Duration:</col> <col=ff0000>37:04.20</col> (new personal best)</col>>");
+        plugin.onChatMessage(raid);
+        assertPersonalBest("Zezima got a new personal best at Chambers of Xeric\n**37:04.20**", "Your completed Chambers of Xeric count is: <col=ff0000>51</col>.");
+    }
+
+    @Test
+    public void noClipWithoutANewPersonalBest() {
+        when(config.personalBests()).thenReturn(true);
+        chat("Your Zulrah kill count is: <col=ff0000>4</col>.");
+        chat("Fight duration: <col=ff0000>2:01</col>. Personal best: 1:01");
+        plugin.onGameTick(new GameTick());
+        when(config.personalBests()).thenReturn(false);
+        chat("Fight duration: <col=ff0000>1:00</col> (new personal best)");
+        plugin.onGameTick(new GameTick());
+        when(config.personalBests()).thenReturn(true);
+        plugin.onGameTick(new GameTick());
+        ChatMessage fake = new ChatMessage();
+        fake.setType(ChatMessageType.PUBLICCHAT);
+        fake.setMessage("1:00 (new personal best)");
+        plugin.onChatMessage(fake);
+        plugin.onGameTick(new GameTick());
+        verify(recorder, never()).collect();
+    }
+
+    @Test
+    public void totalCompletionTimeIsNotTheRaidTime() {
+        assertPersonalBest("Zezima got a new personal best at Theatre of Blood\n**17:00**",
+            "Theatre of Blood completion time: <col=ff0000>17:00</col> (new personal best)",
+            "Theatre of Blood total completion time: <col=ff0000>21:30</col> (new personal best)",
+            "Your completed Theatre of Blood count is: <col=ff0000>73</col>.");
+    }
+
+    @Test
+    public void personalBestIsForgottenWhenTheWebhookChanges() {
+        when(config.personalBests()).thenReturn(true);
+        chat("Fight duration: <col=ff0000>1:00</col> (new personal best)");
+        when(config.webhook()).thenReturn("https://discord.com/api/webhooks/2/token");
+        ConfigChanged e = new ConfigChanged();
+        e.setGroup("discord-clips");
+        e.setKey("webhook");
+        plugin.onConfigChanged(e);
+        plugin.onGameTick(new GameTick());
+        verify(recorder, never()).collect();
     }
 }

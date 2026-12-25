@@ -11,6 +11,7 @@ import net.runelite.api.Player;
 import net.runelite.api.ScriptID;
 import net.runelite.api.events.ActorDeath;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ScriptPreFired;
 import net.runelite.api.gameval.VarClientID;
 import net.runelite.api.gameval.VarbitID;
@@ -40,12 +41,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Slf4j
 @PluginDescriptor(
     name = "Discord Clips",
-    description = "Posts a 5 second video of your drops, pets, collection log slots and deaths to your Discord channel",
-    tags = {"clip", "video", "mp4", "loot", "drop", "pet", "collection", "death", "webhook", "replay"}
+    description = "Posts a 5 second video of your drops, pets, collection log slots, personal bests and deaths to your Discord channel",
+    tags = {"clip", "video", "mp4", "loot", "drop", "pet", "collection", "pb", "personal best", "death", "webhook", "replay"}
 )
 public class DiscordClipsPlugin extends Plugin {
 
@@ -56,6 +59,11 @@ public class DiscordClipsPlugin extends Plugin {
         "You feel something weird sneaking into your backpack",
         "You have a funny feeling like you would have been followed"
     );
+    /** Raids with a "total completion time" announce the completion time as well, which is the one that counts. */
+    private static final Pattern PERSONAL_BEST = Pattern.compile("(?i)(?:duration:|subdued in|(?:floor \\d|overall) time:|(?<!total )completion time:|the fractured archive: total completion time:)"
+        + " ?(?:@.+?@)?([0-9:]+(?:\\.[0-9]+)?) \\(new personal best\\)");
+    /** names what a personal best was for, e.g. "Your Zulrah kill count is: 4" */
+    private static final Pattern KILL_COUNT = Pattern.compile("^Your (?:completion count for |subdued |completed )?(.+?) (?:(?:(?:kill|harvest|lap|completion|success) )?count )?is: ?(?:@.+?@)?[0-9,]+");
     private static final int MAX_LISTED_ITEMS = 5;
     /** clips being made or uploaded at once; they take memory, so any more are posted without a video */
     private static final int MAX_CLIPS = 2;
@@ -89,6 +97,8 @@ public class DiscordClipsPlugin extends Plugin {
     /** where clips go, or null while not recording; guarded by this */
     private HttpUrl webhook;
     private boolean popupStarted;
+    /** time of a new personal best and what was completed, from the messages of the current game tick; guarded by this */
+    private String personalBest, completed;
 
     @Provides
     DiscordClipsConfig provideConfig(ConfigManager configManager) {
@@ -148,6 +158,7 @@ public class DiscordClipsPlugin extends Plugin {
         recorder.stop();
         sender.cancelAll();
         moments = null;
+        personalBest = completed = null;
         clipsInProgress = new AtomicInteger();
     }
 
@@ -181,14 +192,32 @@ public class DiscordClipsPlugin extends Plugin {
 
     @Subscribe
     public void onChatMessage(ChatMessage e) {
-        if (e.getType() != ChatMessageType.GAMEMESSAGE && e.getType() != ChatMessageType.SPAM) return;
+        // Chambers of Xeric times are friends chat notifications
+        if (e.getType() != ChatMessageType.GAMEMESSAGE && e.getType() != ChatMessageType.SPAM && e.getType() != ChatMessageType.FRIENDSCHATNOTIFICATION) return;
         String message = Text.removeTags(e.getMessage());
+        findPersonalBest(message);
         if (config.pets() && PET_MESSAGES.stream().anyMatch(message::startsWith)) {
             clip(playerName() + " got a pet!");
         } else if (config.collectionLog() && message.startsWith(COLLECTION_LOG) && client.getVarbitValue(VarbitID.OPTION_COLLECTION_NEW_ITEM) == 1) {
             // with any other value there is a popup as well, see below
             collectionLog(message.substring(COLLECTION_LOG.length()));
         }
+    }
+
+    private synchronized void findPersonalBest(String message) {
+        if (webhook == null) return;
+        Matcher time = PERSONAL_BEST.matcher(message), count = KILL_COUNT.matcher(message);
+        while (time.find()) personalBest = time.group(1); // the last one is the overall time
+        if (count.find()) completed = count.group(1);
+    }
+
+    /** The time and the kill count come in either order, so wait for both. */
+    @Subscribe
+    public synchronized void onGameTick(GameTick e) {
+        if (personalBest != null && config.personalBests()) {
+            clip(playerName() + " got a new personal best" + (completed == null ? "" : " at " + completed) + "\n**" + personalBest + "**");
+        }
+        personalBest = completed = null;
     }
 
     @Subscribe
