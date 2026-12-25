@@ -6,13 +6,19 @@ import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
+import net.runelite.api.Constants;
 import net.runelite.api.GameState;
+import net.runelite.api.IndexDataBase;
+import net.runelite.api.Perspective;
 import net.runelite.api.Player;
 import net.runelite.api.ScriptID;
+import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.events.ActorDeath;
+import net.runelite.api.events.AreaSoundEffectPlayed;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ScriptPreFired;
+import net.runelite.api.events.SoundEffectPlayed;
 import net.runelite.api.gameval.VarClientID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.callback.ClientThread;
@@ -36,7 +42,9 @@ import okhttp3.HttpUrl;
 import javax.annotation.Nullable;
 import javax.inject.Inject;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,6 +72,10 @@ public class DiscordClipsPlugin extends Plugin {
         + " ?(?:@.+?@)?([0-9:]+(?:\\.[0-9]+)?) \\(new personal best\\)");
     /** names what a personal best was for, e.g. "Your Zulrah kill count is: 4" */
     private static final Pattern KILL_COUNT = Pattern.compile("^Your (?:completion count for |subdued |completed )?(.+?) (?:(?:(?:kill|harvest|lap|completion|success) )?count )?is: ?(?:@.+?@)?[0-9,]+");
+    /** where the game keeps its sound effects */
+    private static final int SOUND_EFFECTS_INDEX = 4;
+    /** more different sounds than this in one clip are left out, to keep loading them quick */
+    private static final int MAX_EFFECTS = 40;
     private static final int MAX_LISTED_ITEMS = 5;
     /** clips being made or uploaded at once; they take memory, so any more are posted without a video */
     private static final int MAX_CLIPS = 2;
@@ -76,6 +88,8 @@ public class DiscordClipsPlugin extends Plugin {
     private DiscordClipsConfig config;
     @Inject
     private FrameRecorder recorder;
+    @Inject
+    private SoundRecorder sounds;
     @Inject
     private DiscordSender sender;
     @Inject
@@ -156,6 +170,7 @@ public class DiscordClipsPlugin extends Plugin {
         webhook = null;
         encoder.shutdownNow();
         recorder.stop();
+        sounds.clear();
         sender.cancelAll();
         moments = null;
         personalBest = completed = null;
@@ -242,6 +257,27 @@ public class DiscordClipsPlugin extends Plugin {
         if (config.deaths() && e.getActor() == client.getLocalPlayer()) clip(playerName() + " died");
     }
 
+    // after plugins that mute sounds
+    @Subscribe(priority = -1)
+    public void onSoundEffectPlayed(SoundEffectPlayed e) {
+        if (!e.isConsumed()) sound(e.getSoundId(), e.getDelay(), 1);
+    }
+
+    @Subscribe(priority = -1)
+    public void onAreaSoundEffectPlayed(AreaSoundEffectPlayed e) {
+        Player p = client.getLocalPlayer();
+        if (e.isConsumed() || p == null) return;
+        // quieter with distance, like in the game
+        LocalPoint here = p.getLocalLocation(), there = LocalPoint.fromScene(e.getSceneX(), e.getSceneY(), p.getWorldView());
+        int distance = Math.max(0, Math.abs(here.getX() - there.getX()) + Math.abs(here.getY() - there.getY()) - Perspective.LOCAL_TILE_SIZE);
+        int range = Math.max(1, e.getRange() * Perspective.LOCAL_TILE_SIZE);
+        if (distance < range) sound(e.getSoundId(), e.getDelay(), 1 - (double) distance / range);
+    }
+
+    private synchronized void sound(int id, int delay, double volume) {
+        if (webhook != null && config.sound()) sounds.played(id, FrameRecorder.now() + (long) delay * Constants.CLIENT_TICK_LENGTH, volume);
+    }
+
     private String playerName() {
         Player p = client.getLocalPlayer();
         return p == null || p.getName() == null ? "You" : p.getName();
@@ -264,12 +300,44 @@ public class DiscordClipsPlugin extends Plugin {
         if (inProgress != clipsInProgress) return; // stopped meanwhile
         List<String> lines = moments;
         moments = null;
-        ExecutorService encoder = this.encoder;
         List<ClipFrame> toEncode = inProgress.incrementAndGet() <= MAX_CLIPS ? frames : List.of();
+        List<SoundRecorder.Played> played = toEncode.isEmpty() || !config.sound() ? List.of()
+            : sounds.between(toEncode.get(0).getTimestamp(), toEncode.get(toEncode.size() - 1).getTimestamp());
+        if (played.isEmpty()) encode(lines, toEncode, played, Map.of(), inProgress);
+        else clientThread.invoke(() -> {
+            if (isCurrent(inProgress)) encode(lines, toEncode, played, loadEffects(played), inProgress);
+        });
+    }
+
+    private synchronized boolean isCurrent(AtomicInteger inProgress) {
+        return inProgress == clipsInProgress;
+    }
+
+    private Map<Integer, byte[]> loadEffects(List<SoundRecorder.Played> played) {
+        Map<Integer, byte[]> effects = new HashMap<>();
+        try {
+            IndexDataBase index = client.getIndex(SOUND_EFFECTS_INDEX);
+            int[] ids = played.stream().mapToInt(SoundRecorder.Played::getId).distinct().limit(MAX_EFFECTS).toArray();
+            for (int id : ids) {
+                int[] files = index.getFileIds(id);
+                byte[] data = files == null || files.length == 0 ? null : index.loadData(id, files[0]);
+                if (data != null) effects.put(id, data);
+            }
+        } catch (RuntimeException e) {
+            log.warn("Failed to load the clip's sound effects", e); // better a silent clip than none
+        }
+        return effects;
+    }
+
+    private synchronized void encode(List<String> lines, List<ClipFrame> frames, List<SoundRecorder.Played> played, Map<Integer, byte[]> effects, AtomicInteger inProgress) {
+        if (inProgress != clipsInProgress) return;
+        ExecutorService encoder = this.encoder;
         encoder.execute(() -> {
             byte[] video = null;
             try {
-                video = Mp4Encoder.encode(toEncode, DiscordSender.MAX_VIDEO_BYTES, encoder::isShutdown);
+                short[] sound = effects.isEmpty() ? new short[0]
+                    : SoundRecorder.mix(played, effects, frames.get(0).getTimestamp(), frames.get(frames.size() - 1).getTimestamp(), encoder::isShutdown);
+                video = Mp4Encoder.encode(frames, DiscordSender.MAX_VIDEO_BYTES, sound, encoder::isShutdown);
             } catch (RuntimeException e) {
                 log.warn("Failed to make the video", e);
             }

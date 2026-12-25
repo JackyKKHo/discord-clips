@@ -21,6 +21,12 @@ import net.runelite.client.game.ItemStack;
 import net.runelite.client.input.KeyManager;
 import net.runelite.client.plugins.loottracker.LootReceived;
 import net.runelite.http.api.loottracker.LootRecordType;
+import net.runelite.api.IndexDataBase;
+import net.runelite.api.WorldView;
+import net.runelite.api.coords.LocalPoint;
+import net.runelite.api.events.AreaSoundEffectPlayed;
+import net.runelite.api.events.SoundEffectPlayed;
+import java.util.ArrayList;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -28,6 +34,7 @@ import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.mockito.Spy;
 import org.mockito.junit.MockitoJUnitRunner;
 
 import java.util.List;
@@ -38,6 +45,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
@@ -63,6 +71,8 @@ public class DiscordClipsPluginEventsTest {
     private KeyManager keyManager;
     @Mock
     private ChatMessageManager chatMessageManager;
+    @Spy
+    private SoundRecorder sounds = new SoundRecorder();
     @InjectMocks
     private DiscordClipsPlugin plugin;
 
@@ -348,5 +358,86 @@ public class DiscordClipsPluginEventsTest {
         plugin.onConfigChanged(e);
         plugin.onGameTick(new GameTick());
         verify(recorder, never()).collect();
+    }
+
+    private byte[] videoAfter(SoundEffectPlayed sound) {
+        IndexDataBase index = mock(IndexDataBase.class);
+        when(client.getIndex(4)).thenReturn(index);
+        when(index.getFileIds(77)).thenReturn(new int[] {0});
+        when(index.loadData(77, 0)).thenReturn(SoundRecorderTest.tone(1, 440, 50, 8_000, 0));
+        doAnswer(i -> {
+            ((Runnable) i.getArgument(0)).run();
+            return null;
+        }).when(clientThread).invoke(any(Runnable.class));
+        long now = FrameRecorder.now();
+        plugin.onSoundEffectPlayed(sound);
+        plugin.onActorDeath(new ActorDeath(me));
+        List<ClipFrame> frames = new ArrayList<>();
+        FrameCompressor c = new FrameCompressor();
+        for (int i = 0; i < 5; i++) frames.add(c.compress(new int[32 * 18], 32, 18, now + i * 100));
+        collected.complete(frames);
+        ArgumentCaptor<byte[]> video = ArgumentCaptor.forClass(byte[].class);
+        verify(sender, timeout(5_000)).send(any(), any(), video.capture(), any());
+        return video.getValue();
+    }
+
+    private static SoundEffectPlayed soundEffect() {
+        SoundEffectPlayed e = new SoundEffectPlayed(null);
+        e.setSoundId(77);
+        return e;
+    }
+
+    private static boolean hasSound(byte[] mp4) {
+        return new String(mp4, java.nio.charset.StandardCharsets.ISO_8859_1).contains("dfLa");
+    }
+
+    @Test
+    public void soundIsAddedWhenTurnedOn() {
+        when(config.sound()).thenReturn(true);
+        assertTrue(hasSound(videoAfter(soundEffect())));
+    }
+
+    @Test
+    public void noSoundByDefault() {
+        assertFalse(hasSound(videoAfter(soundEffect())));
+        assertEquals(0, sounds.between(0, Long.MAX_VALUE).size());
+    }
+
+    @Test
+    public void soundsMutedByOtherPluginsStayMuted() {
+        when(config.sound()).thenReturn(true);
+        SoundEffectPlayed e = soundEffect();
+        e.consume();
+        assertFalse(hasSound(videoAfter(e)));
+    }
+
+    @Test
+    public void aClipIsStillMadeWhenSoundsCantBeLoaded() {
+        when(config.sound()).thenReturn(true);
+        SoundEffectPlayed e = soundEffect();
+        e.setSoundId(78); // the mock has no data for it
+        assertFalse(hasSound(videoAfter(e)));
+    }
+
+    @Test
+    public void areaSoundsGetQuieterWithDistance() {
+        when(config.sound()).thenReturn(true);
+        WorldView world = mock(WorldView.class);
+        when(me.getWorldView()).thenReturn(world);
+        LocalPoint here = LocalPoint.fromScene(50, 50, world);
+        when(me.getLocalLocation()).thenReturn(here);
+        for (int x : new int[] {50, 51, 56, 61, 90}) {
+            AreaSoundEffectPlayed e = new AreaSoundEffectPlayed(null);
+            e.setSoundId(77);
+            e.setSceneX(x);
+            e.setSceneY(50);
+            e.setRange(10);
+            plugin.onAreaSoundEffectPlayed(e);
+        }
+        List<SoundRecorder.Played> heard = sounds.between(0, Long.MAX_VALUE);
+        assertEquals(3, heard.size());
+        assertEquals(1, heard.get(0).getVolume(), 0);
+        assertEquals(1, heard.get(1).getVolume(), 0);
+        assertEquals(0.5, heard.get(2).getVolume(), 0.001);
     }
 }

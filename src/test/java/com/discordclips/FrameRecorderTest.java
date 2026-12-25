@@ -294,6 +294,6 @@ public class FrameRecorderTest {
         List<ClipFrame> frames = collected.get(5, TimeUnit.SECONDS);
         assertEquals(-4_000, frames.get(0).getTimestamp() - t, 100);
         assertEquals(1_000, frames.get(frames.size() - 1).getTimestamp() - t, 150);
-        assertNotNull(Mp4Encoder.encode(frames, DiscordSender.MAX_VIDEO_BYTES, () -> false));
+        assertNotNull(Mp4Encoder.encode(frames, DiscordSender.MAX_VIDEO_BYTES, new short[0], () -> false));
     }
 }

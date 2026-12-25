@@ -6,15 +6,18 @@ import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 
-/** Turns recorded frames into an H.264 MP4, in memory and in plain Java. */
+/** Turns recorded frames and their sound into an MP4 (H.264 and FLAC), in memory and in plain Java. */
 final class Mp4Encoder {
 
     /** quality steps tried until the clip fits: lower is better */
     private static final int[] QP = {21, 25, 29, 34};
     private static final int TIMESCALE = 1000;
+    /** no rotation or scaling */
+    private static final byte[] MATRIX = ints(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000);
     /** H.264 allows at most 172 frames per second; closer frames (after a hiccup) are spread out */
     private static final int MIN_FRAME_MS = 6;
     /** level, macroblocks per frame, macroblocks per second, kbit/s (H.264 table A-1) */
@@ -26,19 +29,23 @@ final class Mp4Encoder {
     private Mp4Encoder() {
     }
 
-    /** @return MP4 bytes no larger than {@code maxBytes}, or {@code null} if there are too few frames, nothing fits or it was cancelled */
+    /**
+     * @param sound from the first frame on, see {@link SoundEffect#SAMPLE_RATE}; may be empty
+     * @return MP4 bytes no larger than {@code maxBytes}, or {@code null} if there are too few frames, nothing fits or it was cancelled
+     */
     @Nullable
-    static byte[] encode(List<ClipFrame> frames, int maxBytes, BooleanSupplier cancelled) {
+    static byte[] encode(List<ClipFrame> frames, int maxBytes, short[] sound, BooleanSupplier cancelled) {
         if (frames.size() < 2) return null;
         for (int qp : QP) {
-            byte[] mp4 = encode(frames, maxBytes, qp, cancelled);
+            byte[] mp4 = encode(frames, maxBytes, sound, qp, cancelled);
             if (mp4 != null || cancelled.getAsBoolean()) return mp4;
         }
-        return null;
+        // better a silent clip than none
+        return sound.length == 0 ? null : encode(frames, maxBytes, new short[0], cancelled);
     }
 
     @Nullable
-    static byte[] encode(List<ClipFrame> frames, int maxBytes, int qp, BooleanSupplier cancelled) {
+    static byte[] encode(List<ClipFrame> frames, int maxBytes, short[] sound, int qp, BooleanSupplier cancelled) {
         ClipFrame first = frames.get(0);
         H264Encoder encoder = new H264Encoder(first.getWidth(), first.getHeight(), qp);
         FrameReader reader = new FrameReader();
@@ -52,7 +59,7 @@ final class Mp4Encoder {
             if (total > maxBytes || encoder.largestMacroblock() > H264Encoder.MAX_MB_BITS) return null;
         }
         byte[] sps = encoder.sps(level(frames, samples)), pps = encoder.pps();
-        byte[] mp4 = mux(frames, samples, sps, pps, first.getWidth(), first.getHeight());
+        byte[] mp4 = mux(frames, samples, sound, sps, pps, first.getWidth(), first.getHeight());
         return mp4.length <= maxBytes ? mp4 : null;
     }
 
@@ -74,7 +81,7 @@ final class Mp4Encoder {
         return 52;
     }
 
-    private static byte[] mux(List<ClipFrame> frames, List<byte[]> samples, byte[] sps, byte[] pps, int w, int h) {
+    private static byte[] mux(List<ClipFrame> frames, List<byte[]> samples, short[] sound, byte[] sps, byte[] pps, int w, int h) {
         int n = samples.size();
         ByteBuffer stts = ByteBuffer.allocate(8 + 8 * n).putInt(0).putInt(n);
         ByteBuffer stsz = ByteBuffer.allocate(12 + 4 * n).putInt(0).putInt(0).putInt(n);
@@ -88,31 +95,52 @@ final class Mp4Encoder {
             duration += ticks;
             data += samples.get(i).length + 4;
         }
+        int soundLength = Math.min(sound.length, (int) ((long) duration * SoundEffect.SAMPLE_RATE / TIMESCALE));
+        List<byte[]> soundFrames = FlacEncoder.encode(Arrays.copyOf(sound, soundLength));
+        int soundData = 0;
+        for (byte[] f : soundFrames) soundData += f.length;
         byte[] ftyp = box("ftyp", ascii("isom"), ints(512), ascii("isomiso2avc1mp41"));
         byte[] moov = null;
         // the index goes first so players can start at once; its size doesn't depend on the offset inside it
         for (int offset = 0, pass = 0; pass < 2; pass++) {
-            moov = moov(stts.array(), stsz.array(), n, duration, offset, sps, pps, w, h);
+            moov = moov(stts.array(), stsz.array(), n, duration, offset + soundData, sps, pps, w, h, soundFrames.isEmpty() ? new byte[0] : soundTrack(soundFrames, soundLength, offset));
             offset = ftyp.length + moov.length + 8;
         }
-        ByteBuffer out = ByteBuffer.allocate(ftyp.length + moov.length + 8 + data).put(ftyp).put(moov).putInt(8 + data).put(ascii("mdat"));
+        ByteBuffer out = ByteBuffer.allocate(ftyp.length + moov.length + 8 + soundData + data).put(ftyp).put(moov).putInt(8 + soundData + data).put(ascii("mdat"));
+        for (byte[] f : soundFrames) out.put(f); // small, so first: then playing can start before everything is loaded
         for (byte[] s : samples) out.putInt(s.length).put(s);
         return out.array();
     }
 
-    private static byte[] moov(byte[] stts, byte[] stsz, int n, int duration, int offset, byte[] sps, byte[] pps, int w, int h) {
-        byte[] matrix = ints(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000);
+    private static byte[] moov(byte[] stts, byte[] stsz, int n, int duration, int offset, byte[] sps, byte[] pps, int w, int h, byte[] soundTrack) {
         byte[] avcC = box("avcC", new byte[] {1, sps[1], sps[2], sps[3], (byte) 0xFF, (byte) 0xE1}, shorts(sps.length), sps, new byte[] {1}, shorts(pps.length), pps);
         byte[] colr = box("colr", ascii("nclx"), shorts(1, 1, 1), new byte[1]);
         byte[] avc1 = box("avc1", shorts(0, 0, 0, 1), new byte[16], shorts(w, h), ints(0x480000, 0x480000, 0), shorts(1), new byte[32], shorts(24, 0xFFFF), avcC, colr);
         byte[] stbl = box("stbl", box("stsd", ints(0, 1), avc1), box("stts", stts), box("stss", ints(0, 1, 1)),
             box("stsc", ints(0, 1, 1, n, 1)), box("stsz", stsz), box("stco", ints(0, 1, offset)));
-        byte[] minf = box("minf", box("vmhd", ints(1, 0, 0)), box("dinf", box("dref", ints(0, 1), box("url ", ints(1)))), stbl);
-        byte[] mdia = box("mdia", box("mdhd", ints(0, 0, 0, TIMESCALE, duration), shorts(0x55C4, 0)),
-            box("hdlr", ints(0, 0), ascii("vide"), new byte[12], ascii("video\0")), minf);
-        byte[] tkhd = box("tkhd", ints(3, 0, 0, 1, 0, duration, 0, 0, 0, 0), matrix, ints(w << 16, h << 16));
-        byte[] mvhd = box("mvhd", ints(0, 0, 0, TIMESCALE, duration, 0x10000), shorts(0x100, 0), ints(0, 0), matrix, new byte[24], ints(2));
-        return box("moov", mvhd, box("trak", tkhd, mdia));
+        byte[] mdia = mdia("vide", TIMESCALE, duration, box("vmhd", ints(1, 0, 0)), stbl);
+        byte[] tkhd = box("tkhd", ints(3, 0, 0, 1, 0, duration, 0, 0, 0, 0), MATRIX, ints(w << 16, h << 16));
+        byte[] mvhd = box("mvhd", ints(0, 0, 0, TIMESCALE, duration, 0x10000), shorts(0x100, 0), ints(0, 0), MATRIX, new byte[24], ints(3));
+        return box("moov", mvhd, box("trak", tkhd, mdia), soundTrack);
+    }
+
+    private static byte[] soundTrack(List<byte[]> frames, int samples, int offset) {
+        int n = frames.size(), last = samples - (n - 1) * FlacEncoder.BLOCK;
+        ByteBuffer stsz = ByteBuffer.allocate(12 + 4 * n).putInt(0).putInt(0).putInt(n);
+        for (byte[] f : frames) stsz.putInt(f.length);
+        byte[] dfLa = box("dfLa", ints(0), ints(0x80000000 | 34), FlacEncoder.streamInfo(SoundEffect.SAMPLE_RATE, samples));
+        byte[] flac = box("fLaC", shorts(0, 0, 0, 1), ints(0, 0), shorts(1, 16, 0, 0), ints(SoundEffect.SAMPLE_RATE << 16), dfLa);
+        byte[] stbl = box("stbl", box("stsd", ints(0, 1), flac), box("stts", n == 1 ? ints(0, 1, 1, last) : ints(0, 2, n - 1, FlacEncoder.BLOCK, 1, last)),
+            box("stsc", ints(0, 1, 1, n, 1)), box("stsz", stsz.array()), box("stco", ints(0, 1, offset)));
+        byte[] mdia = mdia("soun", SoundEffect.SAMPLE_RATE, samples, box("smhd", ints(0, 0)), stbl);
+        int duration = (int) ((long) samples * TIMESCALE / SoundEffect.SAMPLE_RATE);
+        return box("trak", box("tkhd", ints(3, 0, 0, 2, 0, duration, 0, 0, 0), shorts(0x100, 0), MATRIX, ints(0, 0)), mdia);
+    }
+
+    private static byte[] mdia(String type, int timescale, int duration, byte[] header, byte[] stbl) {
+        byte[] minf = box("minf", header, box("dinf", box("dref", ints(0, 1), box("url ", ints(1)))), stbl);
+        return box("mdia", box("mdhd", ints(0, 0, 0, timescale, duration), shorts(0x55C4, 0)),
+            box("hdlr", ints(0, 0), ascii(type), new byte[12], ascii(type + "\0")), minf);
     }
 
     private static byte[] box(String type, byte[]... parts) {

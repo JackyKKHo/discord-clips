@@ -30,7 +30,7 @@ public class Mp4EncoderTest {
 
     @Test
     public void indexPointsAtEverySample() {
-        byte[] mp4 = Mp4Encoder.encode(scene(0, 96, 64, 12), MAX, () -> false);
+        byte[] mp4 = Mp4Encoder.encode(scene(0, 96, 64, 12), MAX, new short[0], () -> false);
         assertNotNull(mp4);
         ByteBuffer b = ByteBuffer.wrap(mp4);
         int pos = 0;
@@ -57,7 +57,7 @@ public class Mp4EncoderTest {
         List<ClipFrame> frames = new ArrayList<>(scene(0, 32, 32, 3));
         ClipFrame last = frames.get(2);
         frames.set(2, at(last, 2_000));
-        byte[] mp4 = Mp4Encoder.encode(frames, MAX, () -> false);
+        byte[] mp4 = Mp4Encoder.encode(frames, MAX, new short[0], () -> false);
         ByteBuffer b = ByteBuffer.wrap(mp4);
         int stts = find(mp4, "stts");
         assertEquals(33, b.getInt(stts + 12));
@@ -67,18 +67,35 @@ public class Mp4EncoderTest {
     @Test
     public void respectsTheSizeLimit() {
         List<ClipFrame> noise = scene(2, 160, 96, 10);
-        int best = Mp4Encoder.encode(noise, MAX, () -> false).length;
-        byte[] smaller = Mp4Encoder.encode(noise, best - 1, () -> false);
+        int best = Mp4Encoder.encode(noise, MAX, new short[0], () -> false).length;
+        byte[] smaller = Mp4Encoder.encode(noise, best - 1, new short[0], () -> false);
         assertNotNull(smaller);
         assertTrue(smaller.length < best);
-        assertNull(Mp4Encoder.encode(noise, 1_000, () -> false));
-        assertNull(Mp4Encoder.encode(noise.subList(0, 1), MAX, () -> false));
+        assertNull(Mp4Encoder.encode(noise, 1_000, new short[0], () -> false));
+        assertNull(Mp4Encoder.encode(noise.subList(0, 1), MAX, new short[0], () -> false));
+    }
+
+    @Test
+    public void soundNeverCostsTheVideo() {
+        List<ClipFrame> frames = scene(0, 96, 64, 50);
+        int silent = Mp4Encoder.encode(frames, MAX, new short[0], 34, () -> false).length;
+        byte[] mp4 = Mp4Encoder.encode(frames, silent, FlacEncoderTest.noise(100_000, 40_000), () -> false);
+        assertNotNull(mp4);
+        assertFalse(new String(mp4, java.nio.charset.StandardCharsets.ISO_8859_1).contains("dfLa"));
+    }
+
+    @Test
+    public void soundEndsWithTheVideo() {
+        List<ClipFrame> frames = scene(0, 96, 64, 5);
+        long ms = frames.get(4).getTimestamp() - frames.get(0).getTimestamp();
+        int samples = (int) ((ms + ms / 4) * SoundEffect.SAMPLE_RATE / 1000);
+        assertArrayEquals(Mp4Encoder.encode(frames, MAX, new short[samples], () -> false), Mp4Encoder.encode(frames, MAX, new short[samples * 5], () -> false));
     }
 
     @Test
     public void stopsWhenCancelled() {
         int[] asked = {0};
-        assertNull(Mp4Encoder.encode(scene(0, 96, 64, 50), MAX, () -> ++asked[0] > 5));
+        assertNull(Mp4Encoder.encode(scene(0, 96, 64, 50), MAX, new short[0], () -> ++asked[0] > 5));
         assertTrue("asked " + asked[0], asked[0] < 10);
     }
 
@@ -87,8 +104,8 @@ public class Mp4EncoderTest {
         ClipFrame f = scene(1, 320, 200, 1).get(0);
         List<ClipFrame> still = new ArrayList<>();
         for (int i = 0; i < 30; i++) still.add(at(f, i * 33L));
-        int one = Mp4Encoder.encode(still.subList(0, 2), MAX, () -> false).length;
-        assertTrue(Mp4Encoder.encode(still, MAX, () -> false).length - one < 6_000);
+        int one = Mp4Encoder.encode(still.subList(0, 2), MAX, new short[0], () -> false).length;
+        assertTrue(Mp4Encoder.encode(still, MAX, new short[0], () -> false).length - one < 6_000);
     }
 
     @Test
@@ -106,8 +123,8 @@ public class Mp4EncoderTest {
             }
             noise.add(new ClipFrame(160, 96, data, null, i * 33L));
         }
-        assertNull("noise at this quality breaks the 3200 bit limit", Mp4Encoder.encode(noise, MAX, 12, () -> false));
-        assertNotNull(Mp4Encoder.encode(noise, MAX, () -> false));
+        assertNull("noise at this quality breaks the 3200 bit limit", Mp4Encoder.encode(noise, MAX, new short[0], 12, () -> false));
+        assertNotNull(Mp4Encoder.encode(noise, MAX, new short[0], () -> false));
     }
 
     @Test
@@ -148,7 +165,8 @@ public class Mp4EncoderTest {
     private static void check(List<ClipFrame> frames, int qp, String name) throws Exception {
         Path f = Files.createTempFile("clip-test", ".mp4");
         try {
-            byte[] mp4 = Mp4Encoder.encode(frames, Integer.MAX_VALUE, qp, () -> false);
+            short[] sound = frames.size() > 9 ? new short[0] : FlacEncoderTest.noise(100 + 1000 * qp, qp * 500);
+            byte[] mp4 = Mp4Encoder.encode(frames, Integer.MAX_VALUE, sound, qp, () -> false);
             if (mp4 == null) {
                 assertTrue(name + " should have fitted the macroblock limit", qp < 26);
                 return;
@@ -174,6 +192,15 @@ public class Mp4EncoderTest {
                 }
             }
             assertEquals(name, got.length, o);
+            if (sound.length == 0) return;
+            p = new ProcessBuilder(System.getenv("FFMPEG"), "-v", "error", "-xerror", "-i", f.toString(), "-vn", "-f", "s16be", "-")
+                .redirectError(new File("build/ffmpeg-err.txt")).start();
+            got = p.getInputStream().readAllBytes();
+            assertEquals(name, 0, p.waitFor());
+            short[] heard = new short[got.length / 2];
+            java.nio.ByteBuffer.wrap(got).asShortBuffer().get(heard);
+            assertTrue(name + " " + heard.length, heard.length > 0 && heard.length <= sound.length);
+            assertArrayEquals(name, java.util.Arrays.copyOf(sound, heard.length), heard);
         } finally {
             Files.delete(f);
         }

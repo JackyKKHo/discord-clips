@@ -46,7 +46,11 @@ RuneLite's *Loot Tracker* plugin, which is on by default.
 If your game stutters, lower *Frame rate* first; *Maximum width* saves memory. When a scene is too busy for the memory limit, the clip
 gets less smooth instead of shorter.
 
-Clips have no sound.
+## Sound
+
+Turn on *Game sound* to add the game's sound effects to your clips. The game's own sound effects have to be on, at any
+volume. Music, jingles and constant background sounds such as waterfalls are not included, and neither is anything else
+on your computer: the plugin doesn't record your speakers or microphone, but plays the same effects again into the clip.
 
 ## How it works
 
@@ -56,6 +60,8 @@ Everything is plain Java, without extra libraries or programs.
 - `FrameCompressor` / `FrameReader` store frames losslessly as differences to the frame before.
 - `H264Encoder` / `Cavlc` make the video (H.264 Constrained Baseline), `Mp4Encoder` wraps it in an MP4 and lowers the
   quality if it would be over 8 MB.
+- `SoundRecorder` remembers which sound effects were played, `SoundEffect` rebuilds them from the game's own data and
+  `FlacEncoder` compresses them.
 - `DiscordSender` posts it, and tries again if the connection drops or Discord is busy.
 
 `./gradlew run` starts RuneLite with the plugin and `./gradlew test` runs the tests. With `FFMPEG=<path to ffmpeg>`, the

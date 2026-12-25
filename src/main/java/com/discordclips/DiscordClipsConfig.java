@@ -65,7 +65,7 @@ public interface DiscordClipsConfig extends Config {
         return Keybind.NOT_SET;
     }
 
-    @ConfigSection(name = "Video", description = "How clips look", position = 2)
+    @ConfigSection(name = "Video", description = "How clips look and sound", position = 2)
     String videoSection = "video";
 
     @ConfigItem(keyName = "chatPrivacy", name = "Chat", description = "Removes the chat box and split private messages from clips and fills the area with colours from around it", section = videoSection, position = 0)
@@ -85,5 +85,10 @@ public interface DiscordClipsConfig extends Config {
     @Units(Units.PIXELS)
     default int maxWidth() {
         return 800;
+    }
+
+    @ConfigItem(keyName = "sound", name = "Game sound", description = "Adds the game's sound effects to clips, but no music.<br/>The game's own sound effects have to be turned on.", section = videoSection, position = 3)
+    default boolean sound() {
+        return false;
     }
 }
