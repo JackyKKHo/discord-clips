@@ -1,0 +1,269 @@
+package com.discordclips;
+
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.inject.Provides;
+import lombok.Value;
+import lombok.extern.slf4j.Slf4j;
+import net.runelite.api.ChatMessageType;
+import net.runelite.api.Client;
+import net.runelite.api.GameState;
+import net.runelite.api.Player;
+import net.runelite.api.ScriptID;
+import net.runelite.api.events.ActorDeath;
+import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.ScriptPreFired;
+import net.runelite.api.gameval.VarClientID;
+import net.runelite.api.gameval.VarbitID;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.chat.ChatMessageManager;
+import net.runelite.client.chat.QueuedMessage;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.game.ItemManager;
+import net.runelite.client.game.ItemStack;
+import net.runelite.client.input.KeyManager;
+import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.loottracker.LootReceived;
+import net.runelite.client.util.HotkeyListener;
+import net.runelite.client.util.QuantityFormatter;
+import net.runelite.client.util.Text;
+import net.runelite.http.api.loottracker.LootRecordType;
+import okhttp3.HttpUrl;
+
+import javax.annotation.Nullable;
+import javax.inject.Inject;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
+@Slf4j
+@PluginDescriptor(
+    name = "Discord Clips",
+    description = "Posts a 5 second video of your drops, pets, collection log slots and deaths to your Discord channel",
+    tags = {"clip", "video", "mp4", "loot", "drop", "pet", "collection", "death", "webhook", "replay"}
+)
+public class DiscordClipsPlugin extends Plugin {
+
+    private static final String COLLECTION_LOG = "New item added to your collection log: ";
+    private static final String COLLECTION_LOG_POPUP = "New item:";
+    private static final List<String> PET_MESSAGES = List.of(
+        "You have a funny feeling like you're being followed",
+        "You feel something weird sneaking into your backpack",
+        "You have a funny feeling like you would have been followed"
+    );
+    private static final int MAX_LISTED_ITEMS = 5;
+    /** clips being made or uploaded at once; they take memory, so any more are posted without a video */
+    private static final int MAX_CLIPS = 2;
+
+    @Inject
+    private Client client;
+    @Inject
+    private ClientThread clientThread;
+    @Inject
+    private DiscordClipsConfig config;
+    @Inject
+    private FrameRecorder recorder;
+    @Inject
+    private DiscordSender sender;
+    @Inject
+    private ItemManager itemManager;
+    @Inject
+    private KeyManager keyManager;
+    @Inject
+    private ChatMessageManager chatMessageManager;
+
+    private HotkeyListener hotkey;
+    /** whether the plugin is on; guarded by this */
+    private boolean active;
+    /** exists while recording; guarded by this */
+    private ExecutorService encoder;
+    /** replaced whenever recording stops, so clips from before don't count; guarded by this */
+    private AtomicInteger clipsInProgress = new AtomicInteger();
+    /** what happened during the clip that is still being recorded; guarded by this */
+    private List<String> moments;
+    /** where clips go, or null while not recording; guarded by this */
+    private HttpUrl webhook;
+    private boolean popupStarted;
+
+    @Provides
+    DiscordClipsConfig provideConfig(ConfigManager configManager) {
+        return configManager.getConfig(DiscordClipsConfig.class);
+    }
+
+    @Override
+    protected void startUp() {
+        hotkey = new HotkeyListener(config::hotkey) {
+            @Override
+            public void hotkeyPressed() {
+                clientThread.invoke(() -> {
+                    if (client.getGameState() != GameState.LOGGED_IN) return;
+                    if (DiscordSender.parseWebhook(config.webhook()) == null) say("Set your Discord webhook URL in the plugin's settings first.");
+                    else clip("Clip from " + playerName());
+                });
+            }
+        };
+        keyManager.registerKeyListener(hotkey);
+        synchronized (this) {
+            active = true;
+            restartRecording();
+        }
+    }
+
+    @Override
+    protected void shutDown() {
+        keyManager.unregisterKeyListener(hotkey);
+        synchronized (this) {
+            active = false;
+            stopRecording();
+        }
+        popupStarted = false;
+    }
+
+    @Subscribe
+    public void onConfigChanged(ConfigChanged e) {
+        if (DiscordClipsConfig.GROUP.equals(e.getGroup()) && "webhook".equals(e.getKey())) {
+            restartRecording(); // nothing meant for the old channel may reach the new one, or the other way around
+        }
+    }
+
+    private synchronized void restartRecording() {
+        stopRecording();
+        // settings can also change on another thread, just after the plugin was turned off
+        webhook = active ? DiscordSender.parseWebhook(config.webhook()) : null;
+        if (webhook == null) return;
+        encoder = Executors.newSingleThreadExecutor(
+            new ThreadFactoryBuilder().setNameFormat("discord-clips-video").setDaemon(true).setPriority(Thread.MIN_PRIORITY).build());
+        recorder.start();
+    }
+
+    private void stopRecording() {
+        if (webhook == null) return;
+        webhook = null;
+        encoder.shutdownNow();
+        recorder.stop();
+        sender.cancelAll();
+        moments = null;
+        clipsInProgress = new AtomicInteger();
+    }
+
+    @Subscribe
+    public void onLootReceived(LootReceived e) {
+        if (!config.loot()) return;
+        List<Drop> drops = new ArrayList<>();
+        long total = 0;
+        for (ItemStack i : e.getItems()) {
+            Drop d = new Drop(itemManager.getItemComposition(i.getId()).getName(), i.getQuantity(), itemManager.getItemPrice(i.getId()) * i.getQuantity());
+            drops.add(d);
+            total += d.value;
+        }
+        if (total < config.minLootValue()) return;
+        // no other player's name leaves the game in text
+        String source = e.getType() == LootRecordType.PLAYER ? "another player" : e.getName();
+        clip(playerName() + " got loot from " + source + "\n" + describe(drops, total));
+    }
+
+    static String describe(List<Drop> drops, long total) {
+        List<Drop> sorted = new ArrayList<>(drops);
+        sorted.sort((a, b) -> Long.compare(b.value, a.value));
+        StringBuilder s = new StringBuilder();
+        for (Drop d : sorted.subList(0, Math.min(MAX_LISTED_ITEMS, sorted.size()))) {
+            s.append(QuantityFormatter.formatNumber(d.quantity)).append(" x ").append(d.name)
+                .append(" (").append(QuantityFormatter.quantityToStackSize(d.value)).append(")\n");
+        }
+        if (sorted.size() > MAX_LISTED_ITEMS) s.append("and ").append(sorted.size() - MAX_LISTED_ITEMS).append(" more\n");
+        return s.append("**Total: ").append(QuantityFormatter.formatNumber(total)).append(" gp**").toString();
+    }
+
+    @Subscribe
+    public void onChatMessage(ChatMessage e) {
+        if (e.getType() != ChatMessageType.GAMEMESSAGE && e.getType() != ChatMessageType.SPAM) return;
+        String message = Text.removeTags(e.getMessage());
+        if (config.pets() && PET_MESSAGES.stream().anyMatch(message::startsWith)) {
+            clip(playerName() + " got a pet!");
+        } else if (config.collectionLog() && message.startsWith(COLLECTION_LOG) && client.getVarbitValue(VarbitID.OPTION_COLLECTION_NEW_ITEM) == 1) {
+            // with any other value there is a popup as well, see below
+            collectionLog(message.substring(COLLECTION_LOG.length()));
+        }
+    }
+
+    @Subscribe
+    public void onScriptPreFired(ScriptPreFired e) {
+        if (e.getScriptId() == ScriptID.NOTIFICATION_START) {
+            popupStarted = true;
+        } else if (e.getScriptId() == ScriptID.NOTIFICATION_DELAY && popupStarted) {
+            popupStarted = false;
+            String text = Text.removeTags(client.getVarcStrValue(VarClientID.NOTIFICATION_MAIN));
+            if (config.collectionLog() && "Collection log".equalsIgnoreCase(client.getVarcStrValue(VarClientID.NOTIFICATION_TITLE)) && text.startsWith(COLLECTION_LOG_POPUP)) {
+                collectionLog(text.substring(COLLECTION_LOG_POPUP.length()));
+            }
+        }
+    }
+
+    private void collectionLog(String item) {
+        clip(playerName() + " filled a collection log slot\n" + item.trim());
+    }
+
+    @Subscribe
+    public void onActorDeath(ActorDeath e) {
+        if (config.deaths() && e.getActor() == client.getLocalPlayer()) clip(playerName() + " died");
+    }
+
+    private String playerName() {
+        Player p = client.getLocalPlayer();
+        return p == null || p.getName() == null ? "You" : p.getName();
+    }
+
+    /** Posts a clip of now. A drop can also be a pet and a collection log slot: moments close together share a clip. */
+    private synchronized void clip(String moment) {
+        if (moments != null) {
+            if (!moments.contains(moment)) moments.add(moment);
+            return;
+        }
+        CompletableFuture<List<ClipFrame>> frames = recorder.collect();
+        if (frames == null) return;
+        moments = new ArrayList<>(List.of(moment));
+        AtomicInteger inProgress = clipsInProgress;
+        frames.thenAccept(f -> makeVideo(f, inProgress));
+    }
+
+    private synchronized void makeVideo(List<ClipFrame> frames, AtomicInteger inProgress) {
+        if (inProgress != clipsInProgress) return; // stopped meanwhile
+        List<String> lines = moments;
+        moments = null;
+        ExecutorService encoder = this.encoder;
+        List<ClipFrame> toEncode = inProgress.incrementAndGet() <= MAX_CLIPS ? frames : List.of();
+        encoder.execute(() -> {
+            byte[] video = null;
+            try {
+                video = Mp4Encoder.encode(toEncode, DiscordSender.MAX_VIDEO_BYTES, encoder::isShutdown);
+            } catch (RuntimeException e) {
+                log.warn("Failed to make the video", e);
+            }
+            send(lines, video, inProgress);
+        });
+    }
+
+    private synchronized void send(List<String> lines, @Nullable byte[] video, AtomicInteger inProgress) {
+        if (inProgress != clipsInProgress) return;
+        sender.send(webhook, lines, video, arrived -> {
+            inProgress.decrementAndGet();
+            if (!arrived) say("Your clip could not be sent to Discord. Check the webhook URL in the plugin's settings.");
+        });
+    }
+
+    private void say(String message) {
+        chatMessageManager.queue(QueuedMessage.builder().type(ChatMessageType.CONSOLE).runeLiteFormattedMessage("Discord Clips: " + message).build());
+    }
+
+    @Value
+    static class Drop {
+        String name;
+        int quantity;
+        long value;
+    }
+}

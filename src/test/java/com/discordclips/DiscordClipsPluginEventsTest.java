@@ -1,0 +1,271 @@
+package com.discordclips;
+
+import net.runelite.api.ChatMessageType;
+import net.runelite.api.Client;
+import net.runelite.api.GameState;
+import net.runelite.api.ItemComposition;
+import net.runelite.api.NPC;
+import net.runelite.api.Player;
+import net.runelite.api.ScriptID;
+import net.runelite.api.events.ActorDeath;
+import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.ScriptPreFired;
+import net.runelite.api.gameval.VarClientID;
+import net.runelite.api.gameval.VarbitID;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.chat.ChatMessageManager;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.game.ItemManager;
+import net.runelite.client.game.ItemStack;
+import net.runelite.client.input.KeyManager;
+import net.runelite.client.plugins.loottracker.LootReceived;
+import net.runelite.http.api.loottracker.LootRecordType;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.MockitoJUnitRunner;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@RunWith(MockitoJUnitRunner.Silent.class)
+public class DiscordClipsPluginEventsTest {
+
+    @Mock
+    private Client client;
+    @Mock
+    private ClientThread clientThread;
+    @Mock
+    private DiscordClipsConfig config;
+    @Mock
+    private FrameRecorder recorder;
+    @Mock
+    private DiscordSender sender;
+    @Mock
+    private ItemManager itemManager;
+    @Mock
+    private KeyManager keyManager;
+    @Mock
+    private ChatMessageManager chatMessageManager;
+    @InjectMocks
+    private DiscordClipsPlugin plugin;
+
+    private final Player me = mock(Player.class);
+    private CompletableFuture<List<ClipFrame>> collected = new CompletableFuture<>();
+
+    @Before
+    public void setUp() {
+        when(config.webhook()).thenReturn("https://discord.com/api/webhooks/1/token");
+        when(config.loot()).thenReturn(true);
+        when(config.pets()).thenReturn(true);
+        when(config.deaths()).thenReturn(true);
+        when(config.collectionLog()).thenReturn(true);
+        when(config.minLootValue()).thenReturn(1_000);
+        when(me.getName()).thenReturn("Zezima");
+        when(client.getLocalPlayer()).thenReturn(me);
+        when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
+        when(recorder.collect()).thenAnswer(i -> collected);
+        ItemComposition bones = mock(ItemComposition.class);
+        when(bones.getName()).thenReturn("Bones");
+        when(itemManager.getItemComposition(anyInt())).thenReturn(bones);
+        when(itemManager.getItemPrice(anyInt())).thenReturn(100L);
+        plugin.startUp();
+    }
+
+    @After
+    public void tearDown() {
+        plugin.shutDown();
+    }
+
+    @SuppressWarnings("unchecked")
+    private String sent() {
+        collected.complete(TestFrames.scene(0, 32, 18, 5));
+        ArgumentCaptor<List<String>> lines = ArgumentCaptor.forClass(List.class);
+        ArgumentCaptor<byte[]> video = ArgumentCaptor.forClass(byte[].class);
+        verify(sender, timeout(5_000)).send(any(), lines.capture(), video.capture(), any());
+        assertNotNull("video", video.getValue());
+        return String.join("\n", lines.getValue());
+    }
+
+    private void chat(String message) {
+        ChatMessage e = new ChatMessage();
+        e.setType(ChatMessageType.GAMEMESSAGE);
+        e.setMessage(message);
+        plugin.onChatMessage(e);
+    }
+
+    private static LootReceived loot(LootRecordType type, int quantity) {
+        return new LootReceived("Vorkath", 1, type, List.of(new ItemStack(526, quantity)), 1, null);
+    }
+
+    @Test
+    public void valuableLoot() {
+        plugin.onLootReceived(loot(LootRecordType.NPC, 25));
+        assertEquals("Zezima got loot from Vorkath\n25 x Bones (2,500)\n**Total: 2,500 gp**", sent());
+    }
+
+    @Test
+    public void playersAreNotNamed() {
+        plugin.onLootReceived(loot(LootRecordType.PLAYER, 25));
+        assertTrue(sent().startsWith("Zezima got loot from another player\n"));
+    }
+
+    @Test
+    public void nothingToClip() {
+        plugin.onLootReceived(loot(LootRecordType.NPC, 9));
+        when(config.loot()).thenReturn(false);
+        plugin.onLootReceived(loot(LootRecordType.NPC, 99));
+        chat("You have a funny feeling about this place");
+        plugin.onActorDeath(new ActorDeath(mock(NPC.class)));
+        when(config.deaths()).thenReturn(false);
+        plugin.onActorDeath(new ActorDeath(me));
+        ChatMessage fake = new ChatMessage();
+        fake.setType(ChatMessageType.PUBLICCHAT);
+        fake.setMessage("You have a funny feeling like you're being followed");
+        plugin.onChatMessage(fake);
+        verify(recorder, never()).collect();
+    }
+
+    @Test
+    public void momentsCloseTogetherShareAClip() {
+        when(client.getVarbitValue(VarbitID.OPTION_COLLECTION_NEW_ITEM)).thenReturn(1);
+        plugin.onLootReceived(loot(LootRecordType.NPC, 25));
+        chat("<col=ff0000>You have a funny feeling like you're being followed.</col>");
+        chat("New item added to your collection log: <col=ff0000>Vorki</col>");
+        chat("New item added to your collection log: <col=ff0000>Vorki</col>");
+        String text = sent();
+        assertTrue(text, text.endsWith("gp**\nZezima got a pet!\nZezima filled a collection log slot\nVorki"));
+        collected = new CompletableFuture<>();
+        plugin.onActorDeath(new ActorDeath(me));
+        verify(recorder, org.mockito.Mockito.times(2)).collect();
+    }
+
+    @Test
+    public void collectionLogPopupCountsOnce() {
+        when(client.getVarbitValue(VarbitID.OPTION_COLLECTION_NEW_ITEM)).thenReturn(3); // chat and popup
+        when(client.getVarcStrValue(VarClientID.NOTIFICATION_TITLE)).thenReturn("Collection log");
+        when(client.getVarcStrValue(VarClientID.NOTIFICATION_MAIN)).thenReturn("New item:<br><col=ffffff>Vorki</col>");
+        chat("New item added to your collection log: Vorki");
+        verify(recorder, never()).collect();
+        plugin.onScriptPreFired(new ScriptPreFired(ScriptID.NOTIFICATION_DELAY));
+        verify(recorder, never()).collect();
+        plugin.onScriptPreFired(new ScriptPreFired(ScriptID.NOTIFICATION_START));
+        plugin.onScriptPreFired(new ScriptPreFired(ScriptID.NOTIFICATION_DELAY));
+        assertEquals("Zezima filled a collection log slot\nVorki", sent());
+    }
+
+    @Test
+    public void tooFewFramesStillSendsTheText() {
+        plugin.onActorDeath(new ActorDeath(me));
+        collected.complete(List.of());
+        verify(sender, timeout(5_000)).send(any(), any(), isNull(), any());
+    }
+
+    @Test
+    public void nothingIsRecordedWithoutAWebhook() {
+        verify(recorder).start();
+        when(config.webhook()).thenReturn("nonsense");
+        ConfigChanged e = new ConfigChanged();
+        e.setGroup("discord-clips");
+        e.setKey("webhook");
+        plugin.onConfigChanged(e);
+        verify(recorder).stop();
+        verify(recorder).start(); // not again
+        plugin.onConfigChanged(e);
+        verify(recorder).stop(); // nothing left to stop
+    }
+
+    @Test
+    public void triggersWhileNotRecordingDoNotBlockLaterClips() {
+        collected = null;
+        plugin.onActorDeath(new ActorDeath(me));
+        collected = new CompletableFuture<>();
+        plugin.onActorDeath(new ActorDeath(me));
+        assertEquals("Zezima died", sent());
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void clipsInProgressAreLimitedUntilTheyAreUploaded() {
+        for (int i = 0; i < 4; i++) {
+            collected = new CompletableFuture<>();
+            plugin.onActorDeath(new ActorDeath(me));
+            collected.complete(TestFrames.scene(0, 32, 18, 5));
+        }
+        ArgumentCaptor<byte[]> video = ArgumentCaptor.forClass(byte[].class);
+        ArgumentCaptor<java.util.function.Consumer<Boolean>> done = ArgumentCaptor.forClass(java.util.function.Consumer.class);
+        verify(sender, timeout(5_000).times(4)).send(any(), any(), video.capture(), done.capture());
+        assertNotNull(video.getAllValues().get(1));
+        assertNull(video.getAllValues().get(2));
+        assertNull(video.getAllValues().get(3));
+        done.getAllValues().forEach(d -> d.accept(true));
+        collected = new CompletableFuture<>();
+        plugin.onActorDeath(new ActorDeath(me));
+        collected.complete(TestFrames.scene(0, 32, 18, 5));
+        verify(sender, timeout(5_000).times(5)).send(any(), any(), video.capture(), any());
+        assertNotNull(video.getValue());
+    }
+
+    @Test
+    public void removingTheWebhookDuringAClipDoesNotBlockLaterOnes() {
+        plugin.onActorDeath(new ActorDeath(me)); // never completes, as the recorder stops
+        ConfigChanged e = new ConfigChanged();
+        e.setGroup("discord-clips");
+        e.setKey("webhook");
+        when(config.webhook()).thenReturn("");
+        plugin.onConfigChanged(e);
+        when(config.webhook()).thenReturn("https://discord.com/api/webhooks/2/token");
+        plugin.onConfigChanged(e);
+        verify(sender).cancelAll();
+        CompletableFuture<List<ClipFrame>> old = collected;
+        collected = new CompletableFuture<>();
+        plugin.onActorDeath(new ActorDeath(me));
+        old.complete(TestFrames.scene(0, 32, 18, 5)); // for the old channel: must go nowhere
+        assertEquals("Zezima died", sent());
+        verify(sender).send(org.mockito.ArgumentMatchers.eq(DiscordSender.parseWebhook("https://discord.com/api/webhooks/2/token")), any(), any(), any());
+    }
+
+    @Test
+    public void lateSettingsChangeDoesNotRecordWhileOff() {
+        plugin.shutDown();
+        ConfigChanged e = new ConfigChanged();
+        e.setGroup("discord-clips");
+        e.setKey("webhook");
+        plugin.onConfigChanged(e);
+        verify(recorder).start();
+        plugin.startUp();
+        verify(recorder, org.mockito.Mockito.times(2)).start();
+    }
+
+    @Test
+    public void nothingIsSentAfterTurningThePluginOff() {
+        plugin.onActorDeath(new ActorDeath(me));
+        plugin.shutDown();
+        collected.complete(TestFrames.scene(0, 32, 18, 5));
+        verify(sender, after(300).never()).send(any(), any(), any(), any());
+    }
+
+    @Test
+    public void longLootIsShortened() {
+        List<DiscordClipsPlugin.Drop> drops = new java.util.ArrayList<>();
+        for (int i = 1; i <= 7; i++) drops.add(new DiscordClipsPlugin.Drop("Item " + i, i, i * 1_000_000L));
+        String text = DiscordClipsPlugin.describe(drops, 28_000_000);
+        assertTrue(text, text.startsWith("7 x Item 7 (7,000K)\n") || text.startsWith("7 x Item 7 (7M)\n"));
+        assertTrue(text, text.endsWith("and 2 more\n**Total: 28,000,000 gp**"));
+    }
+}
